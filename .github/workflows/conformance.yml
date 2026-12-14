@@ -7,7 +7,7 @@ concurrency:
 on:
   pull_request:
   push:
-    branches: ["**"]
+    branches: ["**", "!ci/sealos-300"]
 
 permissions:
   contents: read # to fetch code (actions/checkout)

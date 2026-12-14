@@ -1,6 +1,7 @@
 name: Publish Sealos Distribution
 on:
   push:
+    branches: ['ci/sealos-300']
     tags: ['v3.0.0-sealos.[0-9]+']
 
 permissions:
@@ -11,15 +12,24 @@ concurrency: sealos-${{ github.ref }}
 
 jobs:
   publish:
-    if: github.repository == 'sealos-apps/distribution' && github.event.created && !github.event.deleted
+    if: >-
+      github.repository_id == '1492539673' &&
+      github.repository == 'labring-sigs/distribution' &&
+      github.event.created && !github.event.deleted &&
+      (github.ref_type == 'tag' ||
+       (github.ref == 'refs/heads/ci/sealos-300' &&
+        github.event.head_commit.message == 'ci: publish v3.0.0-sealos.1 from the verified fork tag'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      IMAGE: ghcr.io/sealos-apps/distribution
+      IMAGE: ghcr.io/labring-sigs/distribution
+      SOURCE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v3.0.0-sealos.1' }}
+      SOURCE_SHA: ${{ github.ref_type == 'tag' && github.sha || '9845d1b6b0192a87cdfc146c45cc2eb301b4ff06' }}
       CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ env.SOURCE_TAG }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -27,13 +37,15 @@ jobs:
           cache: false
       - name: Verify tag, test and cross-compile
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v3\.0\.0-sealos\.[1-9][0-9]*$ ]]
-          version=${GITHUB_REF_NAME#v}
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          [[ "$SOURCE_TAG" =~ ^v3\.0\.0-sealos\.[1-9][0-9]*$ ]]
+          version=${SOURCE_TAG#v}
           go test -mod=vendor ./registry/storage/driver/s3-aws -run '^TestWalkStartAfterPagination$' -v
           pkg=github.com/distribution/distribution/v3/version
           for arch in amd64 arm64; do
             GOOS=linux GOARCH=$arch go build -mod=vendor -trimpath \
-              -ldflags "-s -w -X $pkg.version=$version -X $pkg.revision=$GITHUB_SHA" \
+              -ldflags "-s -w -X $pkg.version=$version -X $pkg.revision=$SOURCE_SHA" \
               -o "bin/$arch/registry" ./cmd/registry
           done
           bin/amd64/registry --version | grep -F "$version"
@@ -43,7 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          version=${GITHUB_REF_NAME#v}
+          version=${SOURCE_TAG#v}
           target="$IMAGE:$version"
           if result=$(docker buildx imagetools inspect "$target" 2>&1); then
             echo "Already published $target"
@@ -53,6 +65,60 @@ jobs:
           docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.version=$version" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
             -f dockerfiles/sealos.Dockerfile -t "$target" --push bin
           docker buildx imagetools inspect "$target"
+          docker pull "$target"
+          docker run --rm --network none "$target" --version | grep -F "$version"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$target")" = "$SOURCE_SHA"
+      - name: Check both platforms and dry-run GC offline
+        run: |
+          target="$IMAGE:${SOURCE_TAG#v}"
+          docker buildx imagetools inspect --raw "$target" | jq -e '
+            [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+          mkdir smoke
+          cat > smoke/config.yml <<'CONFIG'
+          version: 0.1
+          storage:
+            s3:
+              region: us-east-1
+              bucket: local-test
+              regionendpoint: http://127.0.0.1:9123
+              forcepathstyle: true
+              secure: false
+              rootdirectory: /etc/registry
+          CONFIG
+          cat > smoke/mock.go <<'GO'
+          package main
+
+          import (
+              "fmt"
+              "net/http"
+              "strings"
+          )
+
+          func main() {
+              http.ListenAndServe("127.0.0.1:9123", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                  fmt.Println(r.Method, r.URL)
+                  q := r.URL.Query()
+                  p := q.Get("prefix")
+                  if r.Method != "GET" || q.Has("start-after") || !strings.HasPrefix(p, "etc/registry/") {
+                      http.Error(w, "bad", 400)
+                      return
+                  }
+                  key := ""
+                  if strings.Contains(p, "blobs/") {
+                      key = "<Contents><Key>etc/registry/docker/registry/v2/blobs/sha256/aa/" + strings.Repeat("a", 64) + "/data</Key><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>"
+                  }
+                  fmt.Fprintf(w, "<ListBucketResult><Prefix>%s</Prefix>%s<IsTruncated>false</IsTruncated></ListBucketResult>", p, key)
+              }))
+          }
+          GO
+          go build -o smoke/mock smoke/mock.go
+          docker run --rm --network none -v "$PWD/smoke:/test:ro" \
+            -e REGISTRY_STORAGE_S3_ACCESSKEY=test -e REGISTRY_STORAGE_S3_SECRETKEY=test \
+            -e OTEL_TRACES_EXPORTER=none --entrypoint sh "$target" \
+            -c '/test/mock & sleep 1; registry garbage-collect /test/config.yml --dry-run --delete-untagged=true' \
+            > smoke.log 2>&1 || { cat smoke.log; exit 1; }
+          cat smoke.log
+          grep -F '1 blobs and 0 manifests eligible for deletion' smoke.log
