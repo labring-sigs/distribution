@@ -7,15 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
@@ -1004,5 +1008,66 @@ func compareWalked(t *testing.T, expected, walked []string) {
 		if walked[i] != expected[i] {
 			t.Fatalf("walked in unexpected order: expected %s; walked %s", expected, walked)
 		}
+	}
+}
+
+func TestWalkStartAfterPagination(t *testing.T) {
+	const from = "/docker/registry/v2/repositories"
+	for _, tc := range []struct {
+		name, root, prefix, hint string
+	}{
+		{"rooted", "/store/registry/", "store/registry/docker/registry/v2/repositories/", ""},
+		{"unrooted", "", "docker/registry/v2/repositories/", ""},
+		{"resume", "/store/registry/", "store/registry/docker/registry/v2/repositories/", "a/link"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hint, marker string
+			if tc.hint != "" {
+				hint = from + "/" + tc.hint
+				marker = tc.prefix + tc.hint
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if q.Get("list-type") != "2" || q.Get("prefix") != tc.prefix ||
+					q.Has("start-after") != (marker != "") || q.Get("start-after") != marker {
+					t.Errorf("unexpected ListObjectsV2 query: %v", q)
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, "<Error><Code>InvalidArgument</Code></Error>")
+					return
+				}
+				key, next := "b/link", "<IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken>"
+				switch q.Get("continuation-token") {
+				case "":
+				case "page2":
+					key, next = "c/link", "<IsTruncated>false</IsTruncated>"
+				default:
+					t.Errorf("unexpected continuation token: %v", q)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				fmt.Fprintf(w, `<ListBucketResult>%s<Contents><Key>%s%s</Key><Size>1</Size><LastModified>2025-01-01T00:00:00Z</LastModified></Contents></ListBucketResult>`, next, tc.prefix, key)
+			}))
+			t.Cleanup(server.Close)
+			sess := session.Must(session.NewSession(&aws.Config{
+				Credentials:      credentials.AnonymousCredentials,
+				Endpoint:         aws.String(server.URL),
+				Region:           aws.String("us-east-1"),
+				S3ForcePathStyle: aws.Bool(true),
+			}))
+			d := &driver{S3: s3.New(sess), Bucket: "bucket", RootDirectory: tc.root}
+			var files []string
+			err := d.Walk(context.Background(), from, func(info storagedriver.FileInfo) error {
+				if !info.IsDir() {
+					files = append(files, info.Path())
+				}
+				return nil
+			}, storagedriver.WithStartAfterHint(hint))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{from + "/b/link", from + "/c/link"}; !slices.Equal(files, want) {
+				t.Errorf("walked %v, want %v", files, want)
+			}
+		})
 	}
 }
