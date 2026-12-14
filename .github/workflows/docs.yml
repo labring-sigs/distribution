@@ -24,6 +24,7 @@ jobs:
     # Build the site and upload artifacts using actions/upload-pages-artifact
     steps:
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         id: pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 

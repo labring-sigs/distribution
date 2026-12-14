@@ -1124,10 +1124,14 @@ func (d *driver) doWalk(parentCtx context.Context, objectCount *int64, from, sta
 	}
 
 	listObjectsInput := &s3.ListObjectsV2Input{
-		Bucket:     aws.String(d.Bucket),
-		Prefix:     aws.String(d.s3Path(path)),
-		MaxKeys:    aws.Int64(listMax),
-		StartAfter: aws.String(d.s3Path(startAfter)),
+		Bucket:  aws.String(d.Bucket),
+		Prefix:  aws.String(d.s3Path(path)),
+		MaxKeys: aws.Int64(listMax),
+	}
+	// An empty hint means start at the first object. Mapping it through
+	// s3Path would send the root directory, outside the requested prefix.
+	if startAfter != "" {
+		listObjectsInput.StartAfter = aws.String(d.s3Path(startAfter))
 	}
 
 	ctx, done := dcontext.WithTrace(parentCtx)

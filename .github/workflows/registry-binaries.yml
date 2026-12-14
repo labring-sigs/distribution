@@ -1,0 +1,49 @@
+name: Registry Linux binaries
+
+on:
+  push:
+    branches: [main, fix/registry-gc-tos]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    if: github.repository == 'sealos-apps/distribution'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check S3 walk pagination
+        run: go test -mod=vendor ./registry/storage/driver/s3-aws -run '^TestWalkStartAfterPagination$'
+      - name: Build and verify registry
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bash .github/scripts/build-registry.sh "$ARCH" "$RUNNER_TEMP/dist" "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/dist"
+          archive="registry_${GITHUB_SHA}_linux_${ARCH}.tar.gz"
+          sha256sum -c "$archive.sha256"
+          test "$(tar -tzf "$archive")" = registry
+          tar -xzf "$archive"
+          ./registry --version | grep -F "+sealos.${GITHUB_SHA:0:12}"
+          rm registry
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-${{ github.sha }}-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist/registry_*.tar.gz*
+          if-no-files-found: error
